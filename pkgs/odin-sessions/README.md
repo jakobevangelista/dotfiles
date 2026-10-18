@@ -1,10 +1,14 @@
 # CLI session recovery and Odin-to-Muninn handoff
 
 `odin-sessions` is installed on Odin and Muninn through Home Manager. It uses
-Nix's Python, tmux, SSH, and Neovim. Home Manager installs `~/bin/odin-sessions`.
-An older Odin-only launcher under `~/.local/bin` can take precedence, depending
-on PATH. Check `command -v odin-sessions` after installation and update a
-shadowing launcher to the same package; preserve its backup and private snapshots.
+Nix's Python, tmux, SSH, and Neovim. Home Manager installs the same package at
+both `~/bin/odin-sessions` and `~/.local/bin/odin-sessions`, so PATH order cannot
+select an older user launcher. Run `odin-sessions --version` to confirm
+`odin-sessions 2.1 (side-chat snapshots)`. For a user-only installation, update
+both launchers and preserve the private snapshots. An existing shell can cache
+the system-profile command, and the previous system configuration can reapply
+its old `~/bin` link at boot. Until the new system configuration is activated,
+invoke `~/.local/bin/odin-sessions` explicitly for both snapshot and restore.
 
 Code lives in the Nix store. Private snapshots stay under
 `${XDG_DATA_HOME:-~/.local/share}/odin-session-rescue`, retaining the old default
@@ -74,6 +78,9 @@ snapshot explicitly. The latest snapshot may be stale until refreshed.
 
 - tmux sessions, window/pane layout, names, working directories, and selection.
 - Codex CLI conversations by saved ID, preserving the existing restore flags.
+- Codex side conversations as new saved forks containing their exported dialogue.
+- Codex inside shell wrappers, including `support/window`, and session-specific
+  tmux default commands such as the support case launcher.
 - Identified Amp conversations and its no-TUI server.
 - Neovim sessions and captured unsaved buffers, restored into memory.
 - Ordinary shells in their saved directories.
@@ -98,7 +105,8 @@ before retrying; restore deliberately skips sessions that already exist.
 Use `--snapshot PATH` to select the original backup explicitly.
 
 The script restores tmux workspace state, not running computations, pending
-tool calls, SSH connections, or unsent terminal input. Unsupported programs
+tool calls, SSH connections, or arbitrary unsent terminal input. Codex drafts
+captured through Neovim are saved as files (see below). Unsupported programs
 reopen as shells and are listed in the snapshot notes. Current supported
 agent adapters are Codex and Amp. Terminal captures are saved as recovery
 files, never replayed as shell input.
@@ -116,6 +124,53 @@ odin-sessions restore
 
 The same-boot agent-restore guard remains in place. A shells-only rehearsal
 can run without a reboot. The tool preserves existing tmux sessions.
+
+## Side conversations and drafts
+
+The same `snapshot`, `verify`, and `restore` commands handle side chats; there
+is no separate stitching step. Before snapshot, finish active turns, display
+each side conversation in its pane, and leave the panes alone until capture
+finishes. Run snapshot from a plain shell. Capture uses `/status`, `/export`,
+and the side/parent toggle to verify the current IDs, including clients whose
+startup command still refers to an older conversation. Side capture requires
+Codex's shared local daemon; unknown versions or unsupported views fail closed.
+Capture temporarily zooms each target pane so narrow or hidden panes cannot
+clip status IDs and export commands. Small windows are temporarily enlarged.
+The original selected pane, layout, zoom, dimensions and sizing policy are
+restored even on failure. Side/parent switches wait for a stable composer.
+
+Snapshot exports the complete Markdown transcript, backs up persistent Codex
+histories, then creates a new parent fork using a separate Codex server with
+copied data and no authentication. After that helper stops, it appends native
+message and turn records to the new fork. Original conversations are never
+edited. No model turn is started by this process. The snapshot manifest maps
+the original pane, parent ID, side ID, export, and new saved fork ID.
+
+All exported user/assistant text becomes conversation history for continuation
+and native scrollback. Activity blocks become labelled historical text, never
+live tool calls. If activity exceeds 64 KiB, it stays in scrollback and the
+complete Markdown archive rather than being included in the next model prompt.
+The imported notice gives Codex the archive path. This preserves what `/export`
+contains, not the side chat's private runtime state, pending tools, or image
+binaries that the Markdown export does not include. Existing Codex attachments
+are backed up separately. Stitching uses Codex's internal paginated rollout
+format, tested with 0.157.0 and 0.162.1; rerun the integration test after upgrades.
+
+When the composer has unsent text and `EDITOR`/`VISUAL` selects Neovim, capture
+uses Codex's external editor to save and temporarily clear the exact draft,
+then puts it back before leaving the pane. Draft files and their restoration
+status are recorded in `manifest.json` and `side-chats/capture.json`. After
+reboot, retrieve drafts from those files; restore never submits them or types
+them into the new composer. Unknown editors require saving the draft yourself
+before snapshot. A failure retains the partial backup and leaves the previous
+`latest` unchanged, so check that snapshot reports success before shutting down.
+
+The final daemon audit rejects snapshots with user side chats that were not
+exported. `verify` checks hashes, exact imported message text/roles, and parent
+history dependencies. Restore installs missing histories and archives without
+overwriting host SQLite databases or existing work, then opens side panes on
+the saved fork IDs. Parent histories remain independently resumable. The
+`support` session follows the same flow; its case notes remain in `~/support`.
 
 Restored applications run as commands inside interactive shells. Quitting an
 application, interrupting it with Ctrl+C, or a startup failure returns to that
@@ -145,5 +200,19 @@ The package tests recovery compatibility, transcript-based discovery,
 cross-host guards, transfer verification, overwrite refusal, and unsafe
 archive rejection. Isolated tmux tests verify shell survival after Ctrl+C,
 normal exits, and application failures, plus inherited window settings.
+Side-chat tests check exact roles/text, draft safety, large activity logs,
+parent dependency validation, and retaining `latest` on capture failure.
+
+An opt-in integration test uses real Codex and tmux with a loopback model
+endpoint and disposable homes, sockets, and snapshots. It captures a side chat
+and multiline draft, stops the source processes, restores into a fresh home,
+and verifies the next model request contains parent and side history. It does
+not use account credentials or alter the live workspace:
+
+```sh
+ODIN_SESSIONS_TEST_CODEX="$(command -v codex)" \
+  python3 -B -m unittest discover -s pkgs/odin-sessions -p test_codex_e2e.py
+```
+
 Real session handoff still requires source agents to be
 closed and Muninn to be running with the new package installed.

@@ -2,7 +2,9 @@
 """Snapshot a CLI workspace; recover locally or hand it off from Odin to Muninn."""
 import argparse
 import collections
+from contextlib import closing
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +18,10 @@ import sys
 import tarfile
 import tempfile
 import time
+
+from codex_capture import Capture
+from codex_rpc import codex_home
+import codex_stitch
 
 CODE = Path(__file__).resolve().parent
 BASE = Path(os.environ.get('ODIN_SESSION_RESCUE_DIR',
@@ -38,7 +44,7 @@ def write_json(path, data):
 
 
 def db_open(path):
-    return sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
+    return closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5))
 
 
 def processes():
@@ -57,6 +63,10 @@ def processes():
                     pass
             result[int(p.name)] = dict(parent=parent, args=args, fds=fds,
                 comm=(p / 'comm').read_text().strip(), cwd=os.readlink(p / 'cwd'))
+            if result[int(p.name)]['comm'] in ('codex', '.codex-wrapped'):
+                environment = dict(part.split(b'=', 1) for part in (p / 'environ').read_bytes().split(b'\0') if b'=' in part)
+                home = environment.get(b'CODEX_HOME') or environment.get(b'HOME', os.fsencode(Path.home())) + b'/.codex'
+                result[int(p.name)]['codex_home'] = str(Path(os.fsdecode(home)).resolve())
         except (OSError, TypeError):
             continue
     return result
@@ -76,7 +86,7 @@ def descendants(procs, pid):
 
 
 def codex_metadata():
-    path = Path.home() / '.codex/state_5.sqlite'
+    path = codex_home() / 'state_5.sqlite'
     result = {}
     if path.is_file():
         try:
@@ -88,21 +98,11 @@ def codex_metadata():
             # Muninn owns its database; it may be empty or a newer schema.
             # Recover discovery from portable transcripts, never host SQLite.
             pass
-    found = collections.defaultdict(list)
-    for directory in ('sessions', 'archived_sessions'):
-        for rollout in (Path.home() / '.codex' / directory).rglob('*.jsonl'):
-            try:
-                with rollout.open() as stream:
-                    first = json.loads(stream.readline(1024 * 1024))
-                payload = first.get('payload', {})
-                ident, cwd = payload.get('id'), payload.get('cwd')
-                if first.get('type') == 'session_meta' and isinstance(ident, str) and re.fullmatch(UUID, ident) and isinstance(cwd, str):
-                    found[ident].append(dict(id=ident, cwd=cwd, rollout_path=str(rollout)))
-            except (OSError, ValueError, AttributeError):
-                continue
-    for ident, rows in found.items():
-        if len(rows) == 1 and (ident not in result or not Path(result[ident]['rollout_path']).is_file()):
-            result[ident] = rows[0]
+    index = codex_stitch.rollout_index(codex_home())
+    for ident, entry in codex_stitch.thread_heads(codex_home(), index, result).items():
+        cwd = entry['meta'].get('cwd')
+        if isinstance(cwd, str) and (ident not in result or not Path(result[ident]['rollout_path']).is_file()):
+            result[ident] = dict(id=ident, cwd=cwd, rollout_path=str(entry['path']))
     return result
 
 
@@ -112,6 +112,12 @@ def codex_ids(proc):
         if '/sessions/' in fd and fd.endswith('.jsonl'):
             ids += re.findall(UUID, fd)
     return list(dict.fromkeys(ids or re.findall(UUID, ' '.join(proc['args']))))
+
+
+def codex_clients(children):
+    return [(pid, p) for pid, p in children
+            if p['comm'] in ('codex', '.codex-wrapped')
+            and not any(command in p['args'][1:2] for command in ('app-server', 'exec', 'mcp-server'))]
 
 
 def process_start_ticks(pid):
@@ -150,7 +156,7 @@ def pane_program(pane, children, meta, notes):
             pid == os.getpid() for pid, _ in children):
         # The shell running this snapshot should return as a shell after reboot.
         return dict(kind='shell', cwd=pane['cwd'])
-    if command == 'codex':
+    if command == 'codex' or codex_clients(children):
         ids = list(dict.fromkeys(i for _, p in children
             if p['comm'] in ('codex', '.codex-wrapped') and 'app-server' not in p['args']
             for i in codex_ids(p)))
@@ -173,7 +179,7 @@ def pane_program(pane, children, meta, notes):
                       and 'run' not in p['args'][1:2]]
         for proc in candidates:
             if '--no-tui' in proc['args']:
-                return dict(kind='amp-server', cwd=proc['cwd'], argv=['amp', '--no-tui'])
+                return dict(kind='amp-server', cwd=proc['cwd'], argv=['amp', *proc['args'][1:]])
             ids = re.findall('T-' + UUID, ' '.join(proc['args']))
             if not ids:
                 for fd in proc['fds']:
@@ -252,36 +258,89 @@ return vim.fn.json_encode(out)'''.replace('SESSION', json.dumps(str(directory / 
 
 def snapshot(args):
     os.umask(0o077)
+    BASE.mkdir(parents=True, exist_ok=True)
+    with (BASE / 'snapshot.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another snapshot is already capturing the workspace') from None
+        return snapshot_locked(args)
+
+
+def snapshot_locked(args):
     root = SNAPSHOTS / dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     root.mkdir(parents=True)
     meta, procs, notes = codex_metadata(), processes(), []
+    source_socket = getattr(args, 'socket', None)
+    def source_tmux(*argv):
+        return tmux(*argv, socket=source_socket)
     data = dict(version=1, created_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                 boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-                host=os.uname().nodename, sessions=[], desktop_tasks=[], notes=notes)
+                host=os.uname().nodename, sessions=[], desktop_tasks=[], notes=notes,
+                codex_home=str(codex_home()), side_chats=[], capture_errors=[])
     fmt = '#{session_name}\t#{window_id}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_active}\t#{pane_title}'
-    raw_panes = tmux('list-panes', '-a', '-F', fmt)
+    raw_panes = source_tmux('list-panes', '-a', '-F', fmt)
     panes = []
+    codex_panes = []
     (root / 'terminals').mkdir()
     for line in raw_panes.splitlines():
         session, window, index, pane_index, pane_id, pid, command, cwd, active, title = line.split('\t', 9)
         pane = dict(session=session, window=window, window_index=int(index),
             pane_index=int(pane_index), id=pane_id, pid=int(pid), command=command, cwd=cwd,
             active=active == '1', title=title, key=f'{session}:{index}.{pane_index}')
-        pane['program'] = pane_program(pane, descendants(procs, int(pid)), meta, notes)
+        children = descendants(procs, int(pid))
+        clients = codex_clients(children)
+        if clients or command == 'codex':
+            pane['program'] = dict(kind='shell', cwd=cwd)
+            pane['codex_no_daemon'] = any('--no-daemon' in p['args'] for _, p in clients)
+            codex_panes.append(pane)
+            if len(clients) != 1:
+                data['capture_errors'].append(f'{pane["key"]}: expected exactly one interactive Codex client')
+            elif clients[0][1].get('codex_home') != str(codex_home().resolve()):
+                data['capture_errors'].append(f'{pane["key"]}: this client uses another CODEX_HOME; snapshot it separately')
+                codex_panes.remove(pane)
+        else:
+            pane['program'] = pane_program(pane, children, meta, notes)
         for suffix, extra in [('scrollback', ['-S', '-']), ('alternate', ['-a'])]:
             target = root / 'terminals' / f'pane-{pane_id[1:]}-{suffix}.txt'
             try:
-                target.write_text(tmux('capture-pane', '-p', '-e', *extra, '-t', pane_id) + '\n')
+                target.write_text(source_tmux('capture-pane', '-p', '-e', *extra, '-t', pane_id) + '\n')
             except subprocess.CalledProcessError:
                 pass
         panes.append(pane)
+    captures = []
+    if codex_panes:
+        capture = Capture(root, source_tmux, run, processes, descendants, meta)
+        try:
+            records, errors = capture.all(codex_panes)
+            data['capture_errors'].extend(errors)
+            for record in records:
+                pane = next(p for p in panes if p['id'] == record['pane_id'])
+                if record['side']:
+                    captures.append(record)
+                    ident = record['parent_id']
+                else:
+                    ident = record['thread_id']
+                row = meta[ident]
+                argv = ['codex', 'resume', ident, '--yolo', '-C', row['cwd']]
+                if pane['codex_no_daemon']:
+                    argv.append('--no-daemon')
+                pane['program'] = dict(kind='codex', thread_id=ident, cwd=row['cwd'], argv=argv)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            data['capture_errors'].append('Codex capture failed: ' + str(exc))
+        data['drafts'] = capture.drafts
+        data['codex_control_audited'] = capture.audit
+    current_panes = set(source_tmux('list-panes', '-a', '-F', '#{pane_id}').splitlines())
+    if current_panes != {p['id'] for p in panes}:
+        data['capture_errors'].append('The tmux pane inventory changed during capture; retry with the workspace idle')
     wf = '#{session_name}\t#{window_id}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{window_width}\t#{window_height}\t#{window_active}\t#{window_zoomed_flag}'
     sessions = {}
-    for line in tmux('list-windows', '-a', '-F', wf).splitlines():
+    for line in source_tmux('list-windows', '-a', '-F', wf).splitlines():
         name, wid, index, title, layout, width, height, active, zoomed = line.split('\t', 8)
         if name not in sessions:
             sessions[name] = dict(name=name, windows=[],
-                base_index=tmux('show-options', '-A', '-v', '-t', name, 'base-index'))
+                base_index=source_tmux('show-options', '-A', '-v', '-t', name, 'base-index'),
+                default_command=source_tmux('show-options', '-A', '-v', '-t', name, 'default-command'))
         sessions[name]['windows'].append(dict(index=int(index), name=title, layout=layout,
             width=int(width), height=int(height), active=active == '1', zoomed=zoomed == '1',
             panes=sorted([p for p in panes if p['session'] == name and p['window'] == wid],
@@ -289,8 +348,9 @@ def snapshot(args):
     data['sessions'] = list(sessions.values())
     editors = {p['program']['pid'] for p in panes if p['program']['kind'] == 'nvim'}
     # Also preserve editors waiting inside a Codex tool, without restarting those tool commands.
-    editors.update(int(m[1]) for line in Path('/proc/net/unix').read_text().splitlines()
-                   if (m := re.search(r'/nvim\.(\d+)\.\d+$', line)))
+    if not source_socket:
+        editors.update(int(m[1]) for line in Path('/proc/net/unix').read_text().splitlines()
+                       if (m := re.search(r'/nvim\.(\d+)\.\d+$', line)))
     data['editors'] = {}
     for pid in editors:
         try:
@@ -309,17 +369,17 @@ def snapshot(args):
             desktop_ids.update(codex_ids(proc))
     data['desktop_tasks'] = [meta[i] for i in sorted(desktop_ids) if i in meta]
     notes.append('Desktop tasks remain in the app task list; this script restores tmux, not app navigation.')
-    notes.append('Side chats are ephemeral: only text visible in captured terminal screens is backed up. They cannot be resumed by ID after expiration.')
-    notes.append('Running commands, shell jobs, SSH connections and unsent drafts are not resumed. Screen captures preserve visible text only.')
+    notes.append('Side chats reopen as saved parent forks with imported conversation text and archived activity. Running tools are not replayed.')
+    notes.append('Running commands, shell jobs and SSH connections are not resumed. Captured drafts are saved as files, never submitted.')
     print(f'Backing up Codex histories to {root}', flush=True)
-    codex = Path.home() / '.codex'
+    codex = codex_home()
     backup = root / 'codex-backup'
     backup.mkdir()
     for pattern in ['state_*.sqlite', 'thread_history_*.sqlite', 'queue_*.sqlite', 'goals_*.sqlite', 'memories_*.sqlite']:
         for source in codex.glob(pattern):
-            with db_open(source) as src, sqlite3.connect(backup / source.name) as dst:
+            with db_open(source) as src, closing(sqlite3.connect(backup / source.name)) as dst:
                 src.backup(dst, pages=128, sleep=0.05)
-    for directory in ['sessions', 'archived_sessions']:
+    for directory in ['sessions', 'archived_sessions', 'attachments', 'recovery']:
         if (codex / directory).exists():
             for source in (codex / directory).rglob('*'):
                 if source.is_file():
@@ -327,6 +387,22 @@ def snapshot(args):
     for name in ['session_index.jsonl', 'history.jsonl', 'config.toml']:
         if (codex / name).is_file():
             backup_file(codex / name, backup / name)
+    if captures and not data['capture_errors']:
+        try:
+            if len({c['side_id'] for c in captures}) != len(captures):
+                raise ValueError('A side chat is displayed in multiple panes; use one pane per side chat during snapshot')
+            executable = shutil.which('codex')
+            if not executable:
+                raise RuntimeError('Codex executable is required to create saved side-chat forks')
+            print(f'Stitching {len(captures)} side chats into saved forks', flush=True)
+            data['side_chats'] = codex_stitch.build_forks(root, captures, executable)
+            for side in data['side_chats']:
+                pane = next(p for p in panes if p['id'] == side['pane_id'])
+                program = pane['program']
+                program['argv'][2] = program['thread_id'] = side['thread_id']
+                program['side_id'] = side['side_id']
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            data['capture_errors'].append('Side-chat stitching failed: ' + str(exc))
     amp_ids = sorted({i for p in panes for i in p['program'].get('thread_ids', [])})
     if amp_ids:
         (root / 'amp-backup').mkdir()
@@ -337,7 +413,7 @@ def snapshot(args):
             (root / 'amp-backup' / f'{thread_id}.json').write_text(payload + '\n')
         except Exception as exc:
             notes.append(f'Amp {thread_id}: export failed ({exc}); resuming requires its existing Amp storage.')
-    for name in ['README.md', 'rescue.py', 'restore-buffers.lua']:
+    for name in ['README.md', 'rescue.py', 'codex_rpc.py', 'codex_capture.py', 'codex_stitch.py', 'restore-buffers.lua']:
         if (CODE / name).is_file():
             shutil.copy2(CODE / name, root / name)
     for name in ['SIDE-CONVERSATION-NOTES.md', 'verified-codex-processes.json']:
@@ -345,7 +421,8 @@ def snapshot(args):
             shutil.copy2(BASE / name, root / name)
     data['counts'] = dict(panes=len(panes), sessions=len(sessions),
         programs=dict(collections.Counter(p['program']['kind'] for p in panes)),
-        unique_codex_tasks=len({p['program']['thread_id'] for p in panes if p['program']['kind'] == 'codex'}))
+        unique_codex_tasks=len({p['program']['thread_id'] for p in panes if p['program']['kind'] == 'codex'}),
+        side_chats=len(data['side_chats']))
     write_json(root / 'manifest.json', data)
     # Hash completed backup files so a verify command can detect corruption.
     hashes = {}
@@ -354,9 +431,14 @@ def snapshot(args):
             with file.open('rb') as f:
                 hashes[str(file.relative_to(root))] = hashlib.file_digest(f, 'sha256').hexdigest()
     write_json(root / 'checksums.json', hashes)
+    try:
+        verify_snapshot(root, data)
+    except (ValueError, RuntimeError) as exc:
+        raise RuntimeError(f'Incomplete snapshot retained at {root}; previous latest unchanged.\n{exc}') from exc
     link = BASE / 'latest.new'
     link.symlink_to(root)
     link.replace(BASE / 'latest')
+    os.sync()
     print(json.dumps(data['counts'], indent=2))
     print(f'Snapshot complete: {root}\nRefresh just before reboot: odin-sessions snapshot')
     for note in notes:
@@ -382,7 +464,7 @@ def remap_layout(layout, mapping):
 
 
 def launch_command(root, pane):
-    argv = [sys.executable, str(Path(__file__).resolve()), 'launch',
+    argv = [sys.executable, '-B', str(Path(__file__).resolve()), 'launch',
             '--snapshot', str(root), '--pane', pane['id']]
     if pane['program']['kind'] == 'codex':
         # New shells can inherit an older PATH from the tmux server. Launch
@@ -407,7 +489,8 @@ def agent_processes():
     """CLI agents only; do not interrupt app servers or other processes."""
     return [(pid, proc) for pid, proc in processes().items()
             if proc['comm'] in ('codex', '.codex-wrapped', 'amp', '.amp-wrapped')
-            and 'app-server' not in proc['args']]
+            and 'app-server' not in proc['args']
+            and proc.get('codex_home', str(codex_home().resolve())) == str(codex_home().resolve())]
 
 
 def prepare_codex(programs):
@@ -444,12 +527,23 @@ def preflight(panes, root, shells_only=False):
     if absent:
         raise RuntimeError('Required programs are unavailable; no panes created: ' + ', '.join(absent))
     codex_threads = {p['thread_id'] for p in programs if p['kind'] == 'codex'}
+    imports = []
     if codex_threads:
         meta = codex_metadata()
-        unresolved = [ident for ident in codex_threads
-                      if ident not in meta or not Path(meta[ident]['rollout_path']).is_file()]
-        if unresolved:
-            raise RuntimeError(f'{len(unresolved)} saved Codex histories are unavailable on this host; no panes created. Check the shared sessions mount.')
+        imports = codex_stitch.install_plan(root, codex_threads, meta, codex_home())
+        if (root / 'manifest.json').is_file():
+            saved = json.loads((root / 'manifest.json').read_text())
+            for side in saved.get('side_chats', []):
+                if side['thread_id'] in codex_threads:
+                    source = snapshot_file(root / 'codex-backup', side['recovery_relative'])
+                    target = codex_home() / side['recovery_relative']
+                    if target.exists() and codex_stitch.digest(target) != side['sha256']:
+                        raise ValueError('A side-chat archive conflicts with an existing recovery file')
+                    imports.append((source, target))
+            for source in (root / 'codex-backup/attachments').rglob('*'):
+                target = codex_home() / source.relative_to(root / 'codex-backup')
+                if source.is_file() and not target.exists():
+                    imports.append((source, target))
     amp_threads = {ident for p in programs for ident in p.get('thread_ids', [])}
     for _, proc in agent_processes():
         if proc['comm'] in ('codex', '.codex-wrapped') and codex_threads:
@@ -463,6 +557,7 @@ def preflight(panes, root, shells_only=False):
             directory = root / 'editors' / str(program['pid'])
             if not all((directory / name).is_file() for name in ('session.vim', 'buffers.json')):
                 raise RuntimeError('Saved editor state is incomplete; no panes created.')
+    codex_stitch.install_files(imports)
     prepare_codex(programs)
 
 
@@ -490,6 +585,8 @@ def restore(args):
                     argv = program_argv(program) if 'argv' in program else [program['cwd']]
                     print(f"  {p['key']} {program['kind']}: {argv}")
         return
+    if 'side_chats' in data:
+        verify_snapshot(root, data)
     # Check all directories and histories before creating the first pane.
     pending = [p for s in data['sessions'] if args.prefix + s['name'] not in existing
                for w in s['windows'] for p in w['panes']]
@@ -509,6 +606,8 @@ def restore(args):
         tmux('set-option', '-t', name, '@odin_rescue_snapshot', str(root), socket=args.socket)
         tmux('set-option', '-t', name, 'renumber-windows', 'off', socket=args.socket)
         tmux('set-option', '-t', name, 'base-index', session['base_index'], socket=args.socket)
+        if session.get('default_command'):
+            tmux('set-option', '-t', name, 'default-command', session['default_command'], socket=args.socket)
         current_index = tmux('display-message', '-p', '-t', first_window, '#{window_index}', socket=args.socket)
         if int(current_index) != first['index']:
             tmux('move-window', '-s', first_window, '-t', f"{name}:{first['index']}", socket=args.socket)
@@ -603,17 +702,24 @@ def verify_snapshot(root, data):
     for path in (root / 'codex-backup').glob('*.sqlite'):
         # These are completed online backups, not live databases. Immutable
         # mode avoids creating WAL/SHM sidecars while verifying a snapshot.
-        with sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True) as db:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
             if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError(f'Database integrity check failed: {path.name}')
+    saved_threads = set()
+    index = codex_stitch.rollout_index(root / 'codex-backup')
     for session in data['sessions']:
         for window in session['windows']:
             for pane in window['panes']:
                 p = pane['program']
                 if p['kind'] == 'codex':
-                    matches = list((root / 'codex-backup/sessions').rglob('*' + p['thread_id'] + '.jsonl'))
-                    if len(matches) != 1 or matches[0].stat().st_size == 0:
+                    saved_threads.add(p['thread_id'])
+                    if p['thread_id'] not in index:
                         raise ValueError(f'Missing saved Codex history: {p["thread_id"]}')
+    for side in data.get('side_chats', []):
+        codex_stitch.verify_side(root, side)
+    codex_stitch.install_plan(root, saved_threads, {}, root / '.verify-destination')
+    if data.get('capture_errors'):
+        raise RuntimeError('Conversation capture is incomplete:\n' + '\n'.join(data['capture_errors']))
     failures = [note for note in data.get('notes', []) if any(marker in note for marker in (
         'snapshot failed:', 'export failed (', 'ID could not be uniquely verified',
         'thread could not be verified', 'Neovim RPC server unavailable'))]
@@ -710,8 +816,10 @@ def send(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', action='version', version='odin-sessions 2.1 (side-chat snapshots)')
     subs = parser.add_subparsers(dest='command', required=True)
-    subs.add_parser('snapshot')
+    sub = subs.add_parser('snapshot')
+    sub.add_argument('--socket', help='Source tmux socket name (also useful for isolated tests)')
     for command in ['restore', 'verify', 'launch']:
         sub = subs.add_parser(command)
         sub.add_argument('--snapshot', help='Snapshot directory; defaults to latest')

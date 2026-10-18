@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import rescue
+from codex_capture import Capture
 
 
 class TmuxRestoreTests(unittest.TestCase):
@@ -55,6 +56,28 @@ class TmuxRestoreTests(unittest.TestCase):
         return dict(line.split('|', 1) for line in self.command(
             'list-panes', '-a', '-F', '#{pane_id}|#{pane_current_command}'
         ).splitlines())
+
+    def test_capture_expands_hidden_pane_and_restores_layout_on_failure(self):
+        pane = self.command('list-panes', '-t', 'keeper', '-F', '#{pane_id}')
+        sibling = self.command('split-window', '-h', '-t', pane, '-P', '-F', '#{pane_id}', self.sleep + ' 120')
+        self.command('select-pane', '-t', sibling)
+        self.command('resize-pane', '-Z', '-t', sibling)
+        self.command('set-option', '-gw', 'window-size', 'largest')
+        state_format = '#{window_layout}|#{window_zoomed_flag}|#{window_width}x#{window_height}'
+        before = self.command('display-message', '-p', '-t', sibling, state_format)
+        capture = Capture(self.root, self.command, None, None, None, {})
+        with self.assertRaisesRegex(RuntimeError, 'capture failure'):
+            with capture.readable_pane({'id': pane}):
+                size = self.command('display-message', '-p', '-t', pane, '#{pane_width} #{pane_height}')
+                width, height = map(int, size.split())
+                self.assertGreaterEqual(width, 120)
+                self.assertGreaterEqual(height, 32)
+                self.assertEqual(self.command('display-message', '-p', '-t', pane, '#{pane_active}'), '1')
+                raise RuntimeError('capture failure')
+        self.assertEqual(self.command('display-message', '-p', '-t', sibling, state_format), before)
+        self.assertEqual(self.command('display-message', '-p', '-t', sibling, '#{pane_active}'), '1')
+        self.command('set-option', '-gw', 'window-size', 'latest')
+        self.assertEqual(self.command('show-option', '-wAv', '-t', pane, 'window-size'), 'latest')
 
     def restore_program(self, argv):
         # Spaces and shell metacharacters in the snapshot path must be quoted.

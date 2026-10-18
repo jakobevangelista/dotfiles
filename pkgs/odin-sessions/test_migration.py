@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tarfile
 import tempfile
 import subprocess
@@ -48,6 +49,7 @@ class MigrationTests(unittest.TestCase):
             patch.object(rescue, 'BASE', self.root / 'state'),
             patch.object(rescue, 'SNAPSHOTS', self.root / 'state/snapshots'),
             patch.object(rescue.Path, 'home', return_value=self.root / 'home'),
+            patch.dict(os.environ, {'CODEX_HOME': str(self.root / 'home/.codex')}),
             patch.object(rescue.shutil, 'disk_usage', return_value=SimpleNamespace(free=10 * 1024**3)),
         ):
             mock.start()
@@ -99,6 +101,21 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(metadata[THREAD]['cwd'], str(self.root))
         self.assertEqual(metadata[THREAD]['rollout_path'], str(path))
         self.assertFalse((self.root / 'home/.codex/state_5.sqlite').exists())
+
+    def test_live_codex_database_is_read_with_its_wal(self):
+        home = self.root / 'home/.codex'
+        home.mkdir(parents=True)
+        path = home / 'sessions/session.jsonl'
+        path.parent.mkdir()
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': {
+            'id': THREAD, 'cwd': str(self.root)}}) + '\n')
+        database = sqlite3.connect(home / 'state_5.sqlite')
+        self.addCleanup(database.close)
+        database.execute('PRAGMA journal_mode=WAL')
+        database.execute('CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT)')
+        database.execute('INSERT INTO threads VALUES (?,?,?)', (THREAD, str(self.root), str(path)))
+        database.commit()
+        self.assertEqual(rescue.codex_metadata()[THREAD]['rollout_path'], str(path))
 
     def test_missing_worktree_is_rejected_before_creating_panes(self):
         with patch.object(rescue, 'tmux') as tmux:
