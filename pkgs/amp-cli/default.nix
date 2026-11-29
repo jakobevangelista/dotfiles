@@ -9,11 +9,11 @@
 
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "amp-cli";
-  version = "0.0.1791936083-ga8cf1c";
+  version = "0.0.1795939239-g2d9651";
 
   src = fetchurl {
     url = "https://static.ampcode.com/cli/${finalAttrs.version}/amp-linux-x64";
-    hash = "sha256-fbKlu51K9bFsiloVwIwS7R+cus3je0hK13YWXME+tPs=";
+    hash = "sha256-+Gp4xWn8OKWgXXYKiSs2gYh31ZcjMNOupHfgPriHUR0=";
   };
 
   nativeBuildInputs = [
