@@ -229,7 +229,17 @@ require('lazy').setup({
   --    require('Comment').setup({})
 
   -- "gc" to comment visual regions/lines
-  { 'numToStr/Comment.nvim', opts = {} },
+  {
+    'numToStr/Comment.nvim',
+    opts = {
+      pre_hook = function(ctx)
+        -- Neovim 0.12 returns nil when a parser is missing, which Comment.nvim does not handle.
+        if vim.bo.filetype == 'python' and ctx.ctype == require('Comment.utils').ctype.linewise then
+          return vim.bo.commentstring
+        end
+      end,
+    },
+  },
 
   -- Here is a more advanced example where we pass configuration
   -- options to `gitsigns.nvim`. This is equivalent to the following Lua:
