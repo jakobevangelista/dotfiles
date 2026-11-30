@@ -30,6 +30,9 @@ Personal macOS and NixOS configuration managed with [nix-darwin](https://github.
 - Host system config
 - Generated hardware config per machine
 
+For SD-card imports, local Premiere edits, and Unraid archives, see the
+[video workflow](scripts/README.md#video-projects-and-camera-cards).
+
 ## Setup
 
 ### Prerequisites
