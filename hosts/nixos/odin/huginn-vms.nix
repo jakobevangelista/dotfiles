@@ -34,7 +34,6 @@ in
   networking = {
     nat = {
       enable = true;
-      externalInterface = "enp7s0";
       internalInterfaces = [ bridgeName ];
     };
 

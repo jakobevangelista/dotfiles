@@ -71,6 +71,7 @@ in {
 
     file = {
       ".config/ghostty".source = ./.config/ghostty;
+      ".config/rex/init.lua".source = ./.config/rex/init.lua;
       ".config/bat/config".text = ''
         --theme=base16
       '';

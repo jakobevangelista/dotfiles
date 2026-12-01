@@ -282,6 +282,67 @@ ssh jakob@<odin-ip>
 
 For a stable address, set a DHCP reservation on your router, or configure a static IP in NixOS. If your network resolves hostnames through router DNS or mDNS/Avahi, you may also be able to use `ssh jakob@odin` or `ssh jakob@odin.local`.
 
+### Odin Network Recovery
+
+Odin's Intel Ethernet port is named `lan0` by matching its permanent MAC
+`3c:7c:3f:ef:f4:dc`, independent of PCI bus numbering. The `odin-lan`
+NetworkManager profile matches that MAC, obtains addresses and DNS automatically,
+and retries activation indefinitely. VM NAT and the restricted LAN SSH fallback
+use the same interface name. Keep the MacBook's `10.0.0.230` and `10.0.0.236`
+addresses reserved in the router for that fallback to work. Replacing Odin's NIC
+requires updating the MAC in `hosts/nixos/odin/networking.nix`.
+
+For the first migration from `enp7s0`, **stage the configuration for the next boot**.
+A live switch would install firewall/NAT rules for `lan0` before the NIC is
+renamed. Have physical console access available and keep the previous boot
+generation as a rollback option:
+
+```bash
+cd ~/dotfiles
+nix flake check --no-build --no-update-lock-file "path:$PWD"
+sudo nixos-rebuild boot --no-update-lock-file --flake "path:$PWD#odin"
+```
+
+Reboot when ready for the interruption (`sudo systemctl reboot`), then verify:
+
+```bash
+ip -br address show lan0
+ip route show default
+nmcli -f NAME,DEVICE connection show --active
+tailscale status
+systemctl --failed
+sudo journalctl --namespace=network -b -u NetworkManager -u tailscaled
+```
+
+NetworkManager logs at INFO level. NetworkManager and Tailscale have a separate persistent
+journal capped at 512 MiB and 30 days (whichever limit is reached first), with a
+30-second sync interval. Container logging cannot consume this budget. Use
+`sudo journalctl --namespace=network --list-boots` to find retained network
+history, or `sudo journalctl --namespace='*' -b` to merge network logs with the
+main journal's kernel, DNS, time-sync, and service lifecycle messages. Abrupt power loss can
+still lose the most recent unsynced messages.
+
+In the [Tailscale Machines console](https://login.tailscale.com/admin/machines),
+select Odin's menu and **Disable key expiry** for unattended access. This is an
+admin-console setting, not a NixOS setting. Verify it with
+`tailscale status --json | jq '.Self.KeyExpiry'` (null or a zero timestamp means
+no expiry). In the machine's firmware, verify **restore power after AC loss** is
+enabled. These settings must be checked separately from rebuilding NixOS.
+
+With console access and a maintenance window, test both recovery paths:
+
+1. Boot Odin with Ethernet disconnected, wait several minutes, then reconnect
+   it. Confirm `odin-lan` obtains a lease and Tailscale returns without commands
+   or service restarts.
+2. Interrupt the router's WAN while keeping its LAN/DHCP running, then restore
+   WAN. Confirm Tailscale reconnects without restarting Odin. Separately test a
+   router restart to cover delayed DHCP availability.
+
+These changes improve recovery and retain evidence; the November 2026 logs did
+not establish why Ethernet address acquisition failed for several days. A UPS
+for Odin and the network equipment, or an independent management connection,
+addresses failure modes that software retries cannot resolve.
+
 ### Muninn Workstation VM
 
 Odin also defines `muninn`, a manually started 20 GiB Cloud Hypervisor
@@ -339,7 +400,7 @@ systemctl --user stop t3code
 tailscale serve status
 ```
 
-T3 Code's headless CLI is pinned to nightly `0.0.46-nightly.20261013.3080` in
+T3 Code's headless CLI is pinned to nightly `0.1.14-nightly.20261203.5637` in
 `pkgs/t3code/default.nix`, with its native binaries patched for NixOS. To upgrade,
 update the version and release archive hash there, build `.#t3code`, then rebuild
 Odin when agents are idle. Nightlies stay pinned until this explicit update;
@@ -381,9 +442,10 @@ sudo nixos-rebuild switch --flake ~/dotfiles#odin
 
 ### Updating Odin AI CLI Packages
 
-Amp, Claude Code, Codex, Grok, Muse, and OpenCode are locally pinned for Odin so they
-can track upstream releases without waiting for nixpkgs. To update all six with the
-flake-provided updater app and verify that each changed package builds:
+Antigravity CLI, Amp, Claude Code, Codex, Grok, Muse, and OpenCode are locally
+pinned for Odin so they can track upstream releases without waiting for nixpkgs.
+To update all seven with the flake-provided updater app and verify that each
+changed package builds:
 
 ```bash
 nix run .#update-ai-tools
@@ -400,6 +462,7 @@ The individual updater apps are available when you need to update or rebuild one
 package:
 
 ```bash
+nix run .#update-antigravity -- [--force]
 nix run .#update-amp -- [latest|VERSION] [--force]
 nix run .#update-claude-code -- [latest|VERSION] [--force]
 nix run .#update-codex -- [latest|VERSION] [--force]
@@ -407,6 +470,10 @@ nix run .#update-grok -- [latest|VERSION] [--force]
 nix run .#update-muse -- [latest|VERSION] [--force]
 nix run .#update-opencode -- [latest|VERSION] [--force]
 ```
+
+Antigravity uses Google's official Linux release manifest and disables its
+in-place self-updater because the Nix store is immutable. Its binary is managed
+by Nix; run `agy` after activation to sign in.
 
 Muse uses the stable channel and checksum manifest from Meta's official installer.
 Its binary is managed by Nix; run `muse` after activation to sign in.
