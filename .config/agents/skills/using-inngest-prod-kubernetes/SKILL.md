@@ -1,6 +1,6 @@
 ---
 name: using-inngest-prod-kubernetes
-description: "Access and operate Inngest production Kubernetes across AWS EKS, NetActuate Ashburn, and Rackspace Ashburn from Muninn, Odin, or Jakob's Mac. Use for context selection, AWS/OIDC auth, tailnet and SSH connectivity, workload scaling, and Kafka consumer lag checks. Excludes staging and Simcity host rollouts."
+description: "Access and operate Inngest production Kubernetes across AWS EKS, NetActuate Ashburn, and Rackspace Ashburn from Muninn, Odin, or Jakob's Mac. Use for context selection, AWS/OIDC auth, tailnet and SSH connectivity, workload scaling, Kafka consumer lag checks, and read-only production Postgres queries through the pgbouncer pod. Excludes staging and Simcity host rollouts."
 ---
 
 # Inngest production Kubernetes
@@ -78,6 +78,11 @@ For a tunnel, verify its remote destination as well as the kubeconfig entry.
 Read [connections.md](references/connections.md) for exact auth, agent
 forwarding, LAN SSH, and tunnel steps. Do not run a Simcity E2E to obtain
 Kubernetes access.
+
+For read-only production Postgres queries, `kubectl exec` into the
+`pgbouncer` Deployment on AWS EKS and run its bundled `psql` with the pod's
+credentials. Read [postgres.md](references/postgres.md) for the exact
+command and the read-only safeguards. Writes need explicit approval.
 
 ## Operate and verify
 

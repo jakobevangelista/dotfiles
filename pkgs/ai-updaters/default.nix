@@ -29,6 +29,103 @@ let
 
   nixCommand = "nix --extra-experimental-features 'nix-command flakes'";
 
+  updateAntigravity = writeShellApplication {
+    name = "update-antigravity";
+    inherit runtimeInputs;
+    text = ''
+      usage() {
+        cat <<'EOF'
+      Usage: update-antigravity [--force]
+
+      Updates pkgs/antigravity-cli/manifest.json from Google's official Linux
+      x64 release manifest and verifies that the resulting Nix package builds.
+      EOF
+      }
+
+      force=false
+      manifest_url="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
+
+      if [ "''${1:-}" = "-h" ] || [ "''${1:-}" = "--help" ]; then
+        usage
+        exit 0
+      elif [ "''${1:-}" = "--force" ]; then
+        force=true
+      elif [ -n "''${1:-}" ]; then
+        usage >&2
+        exit 1
+      fi
+
+      ${repoRootSnippet}
+
+      manifest_file="''${repo_root}/pkgs/antigravity-cli/manifest.json"
+      flake_attr="path:''${repo_root}#nixosConfigurations.odin.pkgs.antigravity-cli"
+
+      if [ ! -f "''${manifest_file}" ]; then
+        echo "Missing manifest file: ''${manifest_file}" >&2
+        exit 1
+      fi
+
+      manifest_json="$(curl -fsSL "''${manifest_url}")"
+      version="$(printf '%s' "''${manifest_json}" | jq -er '.version')"
+
+      if [[ ! "''${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+        echo "Invalid Antigravity CLI version: ''${version}" >&2
+        exit 1
+      fi
+
+      if ! printf '%s' "''${manifest_json}" | jq -e '
+        (.url | type == "string" and startswith("https://storage.googleapis.com/antigravity-public/antigravity-cli/")) and
+        (.sha512 | type == "string" and test("^[0-9a-fA-F]{128}$"))
+      ' >/dev/null; then
+        echo "Invalid Antigravity CLI manifest for ''${version}." >&2
+        exit 1
+      fi
+
+      current_manifest="$(jq -S . "''${manifest_file}")"
+      new_manifest="$(printf '%s' "''${manifest_json}" | jq -S .)"
+      if [ "''${current_manifest}" = "''${new_manifest}" ] && [ "''${force}" != true ]; then
+        echo "Antigravity CLI is already pinned to ''${version}. Use --force to rebuild."
+        exit 0
+      fi
+
+      backup="$(mktemp)"
+      cp "''${manifest_file}" "''${backup}"
+      tmp_home=""
+
+      restore_on_error() {
+        local status=$?
+        if [ "''${status}" -ne 0 ]; then
+          cp "''${backup}" "''${manifest_file}"
+          echo "Restored ''${manifest_file} after failed update." >&2
+        fi
+        rm -f "''${backup}"
+        if [ -n "''${tmp_home}" ]; then
+          rm -rf "''${tmp_home}"
+        fi
+        exit "''${status}"
+      }
+      trap restore_on_error EXIT
+
+      printf '%s\n' "''${manifest_json}" | jq . > "''${manifest_file}"
+
+      echo "Building Antigravity CLI ''${version}..."
+      out_path="$(${nixCommand} build --no-update-lock-file --no-link --print-out-paths "''${flake_attr}")"
+      tmp_home="$(mktemp -d)"
+      actual_version="$(HOME="''${tmp_home}" "''${out_path}/bin/agy" --version)"
+
+      if [[ "''${actual_version}" != *"''${version}"* ]]; then
+        echo "Built Antigravity CLI reported ''${actual_version}, expected ''${version}." >&2
+        exit 1
+      fi
+
+      trap - EXIT
+      rm -f "''${backup}"
+      rm -rf "''${tmp_home}"
+
+      echo "Updated ''${manifest_file}"
+    '';
+  };
+
   updateAmp = writeShellApplication {
     name = "update-amp";
     inherit runtimeInputs;
@@ -776,6 +873,7 @@ let
       releases and verifies each changed package builds.
 
       Packages:
+        - Antigravity CLI
         - Amp
         - Claude Code
         - Codex
@@ -796,6 +894,9 @@ let
         usage >&2
         exit 1
       fi
+
+      echo "==> update-antigravity"
+      "${updateAntigravity}/bin/update-antigravity" "''${force_arg[@]}"
 
       echo "==> update-amp"
       "${updateAmp}/bin/update-amp" latest "''${force_arg[@]}"
@@ -819,6 +920,7 @@ let
 in
 {
   "update-ai-tools" = updateAiTools;
+  "update-antigravity" = updateAntigravity;
   "update-amp" = updateAmp;
   "update-claude-code" = updateClaudeCode;
   "update-codex" = updateCodex;

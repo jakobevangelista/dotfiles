@@ -38,6 +38,7 @@ in {
 
     packages = with pkgs; [
       (pkgs.callPackage ../pkgs/cloud-tools { })
+      antigravity-cli
       amp-cli
       ansible
       bat
@@ -82,6 +83,11 @@ in {
     };
 
     file = {
+      ".local/bin/agy" = {
+        source = "${pkgs.antigravity-cli}/bin/agy";
+        force = true;
+      };
+
       ".config/bat/config".text = ''
         --theme=base16
       '';

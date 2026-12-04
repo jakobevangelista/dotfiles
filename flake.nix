@@ -11,6 +11,10 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    rex = {
+      url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -19,6 +23,7 @@
       nixpkgs,
       nix-darwin,
       home-manager,
+      rex,
       ...
     }:
     let
@@ -45,6 +50,7 @@
       linuxPkgs = nixpkgs.legacyPackages.${linuxSystem};
       aiUpdaters = linuxPkgs.callPackage ./pkgs/ai-updaters { };
       localPackagesOverlay = _final: prev: {
+        antigravity-cli = prev.callPackage ./pkgs/antigravity-cli { };
         amp-cli = prev.callPackage ./pkgs/amp-cli { };
         claude-code = prev.callPackage ./pkgs/claude-code { };
         codex = prev.callPackage ./pkgs/codex { };
@@ -64,6 +70,7 @@
 
         inherit (aiUpdaters)
           update-ai-tools
+          update-antigravity
           update-amp
           update-claude-code
           update-codex
@@ -116,6 +123,7 @@
         in
         {
           update-ai-tools = mkUpdaterApp "update-ai-tools";
+          update-antigravity = mkUpdaterApp "update-antigravity";
           update-amp = mkUpdaterApp "update-amp";
           update-claude-code = mkUpdaterApp "update-claude-code";
           update-codex = mkUpdaterApp "update-codex";
@@ -170,6 +178,8 @@
             home-manager.users.${odinUsername}.imports = [
               ./homes/odin.nix
               ./modules/home/t3code.nix
+              rex.homeManagerModules.default
+              ./modules/home/odin-rex.nix
             ];
           }
         ];

@@ -9,6 +9,7 @@ let
   username = "jakob";
   macWifiIp = "10.0.0.230";
   macEthernetIp = "10.0.0.236";
+  lanInterface = config.networking.nat.externalInterface;
   dockerLoopbackDefaults = {
     # Rootless Docker cannot reach systemd-resolved's host-loopback stub at
     # 127.0.0.53 from its network namespace. Use Odin's upstream resolvers so
@@ -31,6 +32,7 @@ in
     ./hardware-configuration.nix
     ./storage.nix
     ./nvidia.nix
+    ./networking.nix
     ./huginn-vms.nix
     ./muninn-vm.nix
   ];
@@ -56,14 +58,14 @@ in
 
       # LAN fallback for Jakob's MacBook. Keep these IPs reserved in DHCP.
       extraCommands = ''
-        iptables -C nixos-fw -i enp6s0 -p tcp -s ${macWifiIp} --dport 22 -j nixos-fw-accept 2>/dev/null || \
-          iptables -I nixos-fw -i enp6s0 -p tcp -s ${macWifiIp} --dport 22 -j nixos-fw-accept
-        iptables -C nixos-fw -i enp6s0 -p tcp -s ${macEthernetIp} --dport 22 -j nixos-fw-accept 2>/dev/null || \
-          iptables -I nixos-fw -i enp6s0 -p tcp -s ${macEthernetIp} --dport 22 -j nixos-fw-accept
+        iptables -C nixos-fw -i ${lanInterface} -p tcp -s ${macWifiIp} --dport 22 -j nixos-fw-accept 2>/dev/null || \
+          iptables -I nixos-fw -i ${lanInterface} -p tcp -s ${macWifiIp} --dport 22 -j nixos-fw-accept
+        iptables -C nixos-fw -i ${lanInterface} -p tcp -s ${macEthernetIp} --dport 22 -j nixos-fw-accept 2>/dev/null || \
+          iptables -I nixos-fw -i ${lanInterface} -p tcp -s ${macEthernetIp} --dport 22 -j nixos-fw-accept
       '';
       extraStopCommands = ''
-        iptables -D nixos-fw -i enp6s0 -p tcp -s ${macWifiIp} --dport 22 -j nixos-fw-accept 2>/dev/null || true
-        iptables -D nixos-fw -i enp6s0 -p tcp -s ${macEthernetIp} --dport 22 -j nixos-fw-accept 2>/dev/null || true
+        iptables -D nixos-fw -i ${lanInterface} -p tcp -s ${macWifiIp} --dport 22 -j nixos-fw-accept 2>/dev/null || true
+        iptables -D nixos-fw -i ${lanInterface} -p tcp -s ${macEthernetIp} --dport 22 -j nixos-fw-accept 2>/dev/null || true
       '';
     };
   };
