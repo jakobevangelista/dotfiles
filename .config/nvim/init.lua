@@ -130,10 +130,27 @@ vim.keymap.set('t', '<Esc><Esc>', '<C-\\><C-n>', { desc = 'Exit terminal mode' }
 --  Use CTRL+<hjkl> to switch between windows
 --
 --  See `:help wincmd` for a list of all window commands
-vim.keymap.set('n', '<C-h>', '<C-w><C-h>', { desc = 'Move focus to the left window' })
-vim.keymap.set('n', '<C-l>', '<C-w><C-l>', { desc = 'Move focus to the right window' })
-vim.keymap.set('n', '<C-j>', '<C-w><C-j>', { desc = 'Move focus to the lower window' })
-vim.keymap.set('n', '<C-k>', '<C-w><C-k>', { desc = 'Move focus to the upper window' })
+local in_rex = (vim.env.REX_BLOCK or '') ~= '' and (vim.env.TMUX or '') == ''
+for key, direction in pairs { h = 'left', j = 'down', k = 'up', l = 'right' } do
+  local shortcut = '<C-' .. key .. '>'
+  local mapping = '<C-w>' .. shortcut
+  if in_rex then
+    mapping = function()
+      local window = vim.api.nvim_get_current_win()
+      vim.cmd.wincmd { args = { key }, count = vim.v.count1 }
+      if window == vim.api.nvim_get_current_win() and vim.fn.executable('rex') == 1 then
+        vim.system({ 'rex', 'focus', direction }, { text = true }, function(result)
+          if result.code ~= 0 then
+            vim.schedule(function()
+              vim.notify(vim.trim(result.stderr), vim.log.levels.WARN)
+            end)
+          end
+        end)
+      end
+    end
+  end
+  vim.keymap.set('n', shortcut, mapping, { desc = 'Move focus ' .. direction })
+end
 
 -- jakob remaps
 vim.keymap.set('n', '<C-d>', '<C-d>zz')
@@ -931,6 +948,7 @@ require('lazy').setup({
   },
   {
     'christoomey/vim-tmux-navigator',
+    cond = not in_rex,
     cmd = {
       'TmuxNavigateLeft',
       'TmuxNavigateDown',

@@ -71,10 +71,12 @@ in {
 
     file = {
       ".config/ghostty".source = ./.config/ghostty;
+      ".config/rex/init.lua".source = ./.config/rex/init.lua;
       ".config/bat/config".text = ''
         --theme=base16
       '';
       ".config/direnv/lib/hm-nix-direnv.sh".source = "${pkgs.nix-direnv}/share/nix-direnv/direnvrc";
+      "bin/video".source = ./scripts/video.py;
 
       # Symlink the containing directory, rather than karabiner.json itself, so
       # Karabiner can monitor and update its configuration normally.
@@ -172,13 +174,6 @@ in {
 
       shellAliases = {
         vim = "nvim";
-        mkproj = "~/dotfiles/scripts/make_video_project.sh";
-        backupSdCard = "~/dotfiles/scripts/backup_sd_videos.sh";
-        ingestFootage = "~/dotfiles/scripts/ingest_footage.sh";
-        backupProject = "~/dotfiles/scripts/backup_project.sh";
-        backupVideoProjects = "~/dotfiles/scripts/backup_video_projects.sh";
-        backupVideoProjectsFull = "~/dotfiles/scripts/backup_video_projects_full.sh";
-        restoreProjectMedia = "~/dotfiles/scripts/restore_project_media.sh";
         md = "mkdir -p";
         "..." = "cd ../..";
         "...." = "cd ../../..";
